@@ -4,9 +4,11 @@ on:
   pull_request:
     branches:
       - main
+
   push:
     branches:
       - main
+
   workflow_dispatch:
 
 permissions:
@@ -18,17 +20,30 @@ concurrency:
 
 env:
   REGISTRY: demo.goharbor.io
-  IMAGE_NAME: ${{ vars.HARBOR_PROJECT }}/si-demo-harbor-image-push
+
+  # Configure this repository variable as:
+  # HARBOR_PROJECT=si_demo_harbor
+  HARBOR_PROJECT: ${{ vars.HARBOR_PROJECT }}
+
+  IMAGE_REPOSITORY: si-demo-harbor-image-push
+  IMAGE_CACHE_SCOPE: si-demo-harbor-image-push
 
 jobs:
-  test:
-    name: Compile and test
+  verify:
+    name: Application verification
     runs-on: ubuntu-latest
+    timeout-minutes: 15
 
     steps:
+      # ------------------------------------------------------------
+      # 1. Source checkout
+      # ------------------------------------------------------------
       - name: Check out repository
         uses: actions/checkout@v7
 
+      # ------------------------------------------------------------
+      # 2. Java installation and Maven dependency caching
+      # ------------------------------------------------------------
       - name: Set up Java 21
         uses: actions/setup-java@v5
         with:
@@ -36,22 +51,138 @@ jobs:
           java-version: "21"
           cache: maven
 
-      - name: Run Maven verification
-        run: mvn --batch-mode --no-transfer-progress clean verify
+      # ------------------------------------------------------------
+      # 3. Maven project validation
+      # ------------------------------------------------------------
+      - name: Validate Maven project
+        run: >
+          mvn
+          --batch-mode
+          --no-transfer-progress
+          validate
+
+      # ------------------------------------------------------------
+      # 4. Application compilation
+      # ------------------------------------------------------------
+      - name: Compile application
+        run: >
+          mvn
+          --batch-mode
+          --no-transfer-progress
+          clean
+          compile
+
+      # ------------------------------------------------------------
+      # 5. Automated tests
+      # ------------------------------------------------------------
+      - name: Run automated tests
+        run: >
+          mvn
+          --batch-mode
+          --no-transfer-progress
+          test
+
+      # ------------------------------------------------------------
+      # 6. Package creation and remaining Maven verification
+      #
+      # Tests are not repeated because they already ran above.
+      # ------------------------------------------------------------
+      - name: Package and verify application
+        run: >
+          mvn
+          --batch-mode
+          --no-transfer-progress
+          verify
+          -DskipTests
+
 
   publish:
-    name: Build, push and smoke-test image
-    needs: test
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    name: Harbor image publication
+    needs:
+      - verify
+
+    if: >
+      github.ref == 'refs/heads/main' &&
+      github.event_name != 'pull_request'
+
     runs-on: ubuntu-latest
+    timeout-minutes: 20
 
     steps:
+      # ------------------------------------------------------------
+      # 1. Source checkout
+      # ------------------------------------------------------------
       - name: Check out repository
         uses: actions/checkout@v7
 
+      # ------------------------------------------------------------
+      # 2. Validate Harbor configuration
+      # ------------------------------------------------------------
+      - name: Validate Harbor configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          if [[ -z "${HARBOR_PROJECT:-}" ]]; then
+            echo "::error::Repository variable HARBOR_PROJECT is not configured."
+            echo "::error::Set HARBOR_PROJECT to si_demo_harbor."
+            exit 1
+          fi
+
+          if [[ -z "${REGISTRY:-}" ]]; then
+            echo "::error::REGISTRY is not configured."
+            exit 1
+          fi
+
+          if [[ -z "${IMAGE_REPOSITORY:-}" ]]; then
+            echo "::error::IMAGE_REPOSITORY is not configured."
+            exit 1
+          fi
+
+          echo "Harbor configuration is valid."
+
+      # ------------------------------------------------------------
+      # 3. Generate complete image names
+      # ------------------------------------------------------------
+      - name: Generate image references
+        id: image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          image_base="${REGISTRY}/${HARBOR_PROJECT}/${IMAGE_REPOSITORY}"
+          immutable_tag="sha-${GITHUB_SHA}"
+          immutable_image="${image_base}:${immutable_tag}"
+          main_image="${image_base}:main"
+
+          {
+            echo "base=${image_base}"
+            echo "immutable_tag=${immutable_tag}"
+            echo "immutable=${immutable_image}"
+            echo "main=${main_image}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Image repository : ${image_base}"
+          echo "Immutable image  : ${immutable_image}"
+          echo "Movable image    : ${main_image}"
+
+          {
+            echo "## Image references"
+            echo
+            echo "- Repository: \`${image_base}\`"
+            echo "- Immutable image: \`${immutable_image}\`"
+            echo "- Main image: \`${main_image}\`"
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      # ------------------------------------------------------------
+      # 4. Docker Buildx setup
+      # ------------------------------------------------------------
       - name: Set up Docker Buildx
         uses: docker/setup-buildx-action@v4
 
+      # ------------------------------------------------------------
+      # 5. Harbor authentication
+      # ------------------------------------------------------------
       - name: Log in to Harbor
         uses: docker/login-action@v4
         with:
@@ -59,70 +190,263 @@ jobs:
           username: ${{ secrets.HARBOR_USERNAME }}
           password: ${{ secrets.HARBOR_PASSWORD }}
 
-      - name: Generate image tags and OCI labels
-        id: meta
-        uses: docker/metadata-action@v6
-        with:
-          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
-          tags: |
-            type=sha,prefix=sha-,format=long
-            type=raw,value=main
-
-      - name: Build and push image
-        id: build
+      # ------------------------------------------------------------
+      # 6. Build image locally
+      #
+      # push: false separates the build from the Harbor push.
+      # load: true loads the result into the Docker Engine so that
+      # subsequent docker push commands do not rebuild the image.
+      # ------------------------------------------------------------
+      - name: Build Docker image
         uses: docker/build-push-action@v7
         with:
           context: .
           file: ./Dockerfile
           platforms: linux/amd64
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
-          cache-from: type=gha,scope=si-demo-harbor-image-push
-          cache-to: type=gha,mode=max,scope=si-demo-harbor-image-push
 
-      - name: Smoke-test the exact published digest
+          push: false
+          load: true
+
+          tags: |
+            ${{ steps.image.outputs.immutable }}
+            ${{ steps.image.outputs.main }}
+
+          labels: |
+            org.opencontainers.image.title=${{ env.IMAGE_REPOSITORY }}
+            org.opencontainers.image.description=Harbor image for ${{ github.repository }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.image.outputs.immutable_tag }}
+
+          cache-from: |
+            type=gha,scope=${{ env.IMAGE_CACHE_SCOPE }}
+
+          cache-to: |
+            type=gha,mode=max,scope=${{ env.IMAGE_CACHE_SCOPE }}
+
+      # ------------------------------------------------------------
+      # 7. Confirm that both local tags exist
+      # ------------------------------------------------------------
+      - name: Verify locally built image
         shell: bash
-        env:
-          IMAGE_DIGEST: ${{ steps.build.outputs.digest }}
         run: |
           set -euo pipefail
-          image_ref="${REGISTRY}/${IMAGE_NAME}@${IMAGE_DIGEST}"
 
-          docker pull "${image_ref}"
-          docker run --detach \
+          docker image inspect \
+            "${{ steps.image.outputs.immutable }}" \
+            >/dev/null
+
+          docker image inspect \
+            "${{ steps.image.outputs.main }}" \
+            >/dev/null
+
+          echo "Local image verification passed."
+
+          docker image ls \
+            "${{ steps.image.outputs.base }}" \
+            --digests
+
+      # ------------------------------------------------------------
+      # 8. Push immutable commit-SHA tag
+      #
+      # The main tag is intentionally not pushed yet.
+      # ------------------------------------------------------------
+      - name: Push immutable image to Harbor
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Pushing:"
+          echo "${{ steps.image.outputs.immutable }}"
+
+          docker push "${{ steps.image.outputs.immutable }}"
+
+      # ------------------------------------------------------------
+      # 9. Read the published digest directly from Harbor
+      # ------------------------------------------------------------
+      - name: Resolve published Harbor digest
+        id: digest
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          immutable_image="${{ steps.image.outputs.immutable }}"
+
+          manifest_json="$(
+            docker buildx imagetools inspect \
+              "${immutable_image}" \
+              --format '{{json .Manifest}}'
+          )"
+
+          digest="$(
+            jq --raw-output '.digest // empty' <<< "${manifest_json}"
+          )"
+
+          if [[ ! "${digest}" =~ ^sha256:[a-f0-9]{64}$ ]]; then
+            echo "::error::Could not resolve a valid Harbor digest."
+            echo "Resolved value: ${digest}"
+            exit 1
+          fi
+
+          digest_reference="${{ steps.image.outputs.base }}@${digest}"
+
+          {
+            echo "digest=${digest}"
+            echo "reference=${digest_reference}"
+          } >> "${GITHUB_OUTPUT}"
+
+          echo "Published digest:"
+          echo "${digest}"
+
+          echo "Immutable digest reference:"
+          echo "${digest_reference}"
+
+      # ------------------------------------------------------------
+      # 10. Pull the exact published digest
+      # ------------------------------------------------------------
+      - name: Pull exact published image
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker pull "${{ steps.digest.outputs.reference }}"
+
+      # ------------------------------------------------------------
+      # 11. Start smoke-test container
+      # ------------------------------------------------------------
+      - name: Start smoke-test container
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          docker run \
+            --detach \
             --name harbor-smoke-test \
             --publish 8080:8080 \
             --env APP_VERSION="sha-${GITHUB_SHA}" \
-            "${image_ref}"
+            "${{ steps.digest.outputs.reference }}"
 
-          cleanup() {
-            docker logs harbor-smoke-test || true
-            docker rm --force harbor-smoke-test >/dev/null 2>&1 || true
-          }
-          trap cleanup EXIT
+      # ------------------------------------------------------------
+      # 12. Check smoke-test endpoint
+      # ------------------------------------------------------------
+      - name: Verify application endpoint
+        shell: bash
+        run: |
+          set -euo pipefail
 
           for attempt in {1..30}; do
-            if curl --fail --silent --show-error \
+            echo "Health-check attempt ${attempt}/30..."
+
+            if curl \
+              --fail \
+              --silent \
+              --show-error \
               http://localhost:8080/api/hello; then
+
               echo
-              echo "Smoke test passed for ${image_ref}"
+              echo "Smoke test passed."
+              echo "Image: ${{ steps.digest.outputs.reference }}"
               exit 0
             fi
+
             sleep 2
           done
 
-          echo "The container did not become ready in time." >&2
+          echo "::error::The container did not become ready within 60 seconds."
           exit 1
 
-      - name: Write publication summary
+      # ------------------------------------------------------------
+      # 13. Print container logs
+      #
+      # Runs whether the smoke test succeeds or fails.
+      # ------------------------------------------------------------
+      - name: Print smoke-test container logs
+        if: always()
+        shell: bash
+        run: |
+          docker logs harbor-smoke-test || true
+
+      # ------------------------------------------------------------
+      # 14. Remove smoke-test container
+      # ------------------------------------------------------------
+      - name: Remove smoke-test container
+        if: always()
+        shell: bash
+        run: |
+          docker rm \
+            --force \
+            harbor-smoke-test \
+            >/dev/null 2>&1 || true
+
+      # ------------------------------------------------------------
+      # 15. Promote the verified image to main
+      #
+      # This step does not execute if the smoke test failed.
+      # ------------------------------------------------------------
+      - name: Push verified main tag
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          echo "Promoting verified image to:"
+          echo "${{ steps.image.outputs.main }}"
+
+          docker push "${{ steps.image.outputs.main }}"
+
+      # ------------------------------------------------------------
+      # 16. Ensure main points to the tested digest
+      # ------------------------------------------------------------
+      - name: Verify main tag digest
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          manifest_json="$(
+            docker buildx imagetools inspect \
+              "${{ steps.image.outputs.main }}" \
+              --format '{{json .Manifest}}'
+          )"
+
+          main_digest="$(
+            jq --raw-output '.digest // empty' <<< "${manifest_json}"
+          )"
+
+          expected_digest="${{ steps.digest.outputs.digest }}"
+
+          echo "Expected digest: ${expected_digest}"
+          echo "Main tag digest: ${main_digest}"
+
+          if [[ "${main_digest}" != "${expected_digest}" ]]; then
+            echo "::error::The main tag does not point to the tested image."
+            exit 1
+          fi
+
+          echo "The main tag points to the tested image."
+
+      # ------------------------------------------------------------
+      # 17. Final publication summary
+      # ------------------------------------------------------------
+      - name: Write Harbor publication summary
         shell: bash
         run: |
           {
-            echo "## Harbor publication"
             echo
-            echo "- Image: \`${REGISTRY}/${IMAGE_NAME}\`"
-            echo "- Immutable tag: \`sha-${GITHUB_SHA}\`"
-            echo "- Movable tag: \`main\`"
-            echo "- Digest: \`${{ steps.build.outputs.digest }}\`"
+            echo "## Harbor publication completed"
+            echo
+            echo "| Field | Value |"
+            echo "|---|---|"
+            echo "| Harbor project | \`${HARBOR_PROJECT}\` |"
+            echo "| Repository name | \`${IMAGE_REPOSITORY}\` |"
+            echo "| Full repository | \`${{ steps.image.outputs.base }}\` |"
+            echo "| Immutable tag | \`${{ steps.image.outputs.immutable_tag }}\` |"
+            echo "| Immutable image | \`${{ steps.image.outputs.immutable }}\` |"
+            echo "| Main image | \`${{ steps.image.outputs.main }}\` |"
+            echo "| Digest | \`${{ steps.digest.outputs.digest }}\` |"
+            echo "| Digest reference | \`${{ steps.digest.outputs.reference }}\` |"
+            echo
+            echo "### Harbor search"
+            echo
+            echo "Open project \`${HARBOR_PROJECT}\` and search for:"
+            echo
+            echo "\`${IMAGE_REPOSITORY}\`"
           } >> "${GITHUB_STEP_SUMMARY}"
