@@ -48,7 +48,7 @@ Create a Harbor project first, then configure this GitHub repository:
 Repository variable:
 
 ```text
-HARBOR_PROJECT=<your Harbor project name>
+HARBOR_PROJECT=si_demo_harbor
 ```
 
 Repository secrets:
@@ -61,8 +61,8 @@ HARBOR_PASSWORD=<Harbor password or robot-account secret>
 Every successful push to `main` publishes:
 
 ```text
-demo.goharbor.io/<project>/si-demo-harbor-image-push:main
-demo.goharbor.io/<project>/si-demo-harbor-image-push:sha-<full-commit-sha>
+demo.goharbor.io/si_demo_harbor/si-demo-harbor-image-push:main
+demo.goharbor.io/si_demo_harbor/si-demo-harbor-image-push:sha-<full-commit-sha>
 ```
 
 Pull requests run Maven verification but do not receive Harbor credentials and do not push an image.

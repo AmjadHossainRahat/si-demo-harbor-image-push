@@ -1,6 +1,5 @@
 param(
-    [Parameter(Mandatory = $true)]
-    [string]$HarborProject,
+    [string]$HarborProject = "si_demo_harbor",
 
     [string]$SourceTag = "local",
 
